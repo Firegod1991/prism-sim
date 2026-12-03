@@ -11,7 +11,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { ROVER_GLB, LANDER_GLB } from './models.js';
 import { createOps, NISA } from './ops.js';
 import { createRocks, rockGeometries } from './rocks.js';
-import { buildSite, ephemAt, hoursAt, inTable, surfaceK } from './site.js';
+import { buildSite, ephemAt, hoursAt, msAt, inTable, surfaceK } from './site.js';
 import { loadDesign, isPrism } from './rover.js';
 import { addHeritage, keepFor } from './heritage.js';
 import { createMinimap } from './minimap.js';
@@ -1612,6 +1612,7 @@ addEventListener('keydown', (e) => {
   if (EXPLORE && (k === '[' || k === ']')) shiftSun(k === ']' ? 24 : -24);
   if (EXPLORE && (k === '{' || k === '}')) shiftSun(k === '}' ? 120 : -120);
   if (k === 'n') backToNow();
+  if (k === 'f') toggleLight();
   if (k === 'p') $('pwr').classList.toggle('on');
   if (k === 'g') { guide.on = !guide.on; note(guide.on ? 'Route guide on' : 'Route guide off'); }
   if (k === 'c') { camMode = (camMode + 1) % 3; }
@@ -2164,7 +2165,7 @@ function hud() {
     $('goalTxt').textContent = 'Exploring ' + (XS.name || 'the Moon');
     $('wp').textContent = Math.abs(la).toFixed(4) + (la < 0 ? ' S  ' : ' N  ') + Math.abs(lo).toFixed(4) + (lo < 0 ? ' W' : ' E')
       + '  ·  ' + Math.hypot(sx, sy).toFixed(0) + ' m from the lander';
-    $('goalSub').textContent = skyLine() + '.  [ ] a day, N now, M the globe';
+    $('goalSub').textContent = skyLine() + '.  [ ] a day, F ' + (FULL ? 'real time' : 'full light') + ', M the globe';
   } else {
     $('goalTxt').textContent = PHASES[S.phase].g;
     $('wp').textContent = waypointText();
@@ -2893,6 +2894,8 @@ function heritageTick() {
 // Back to the reader's own clock: the sun, Earth and ground as they are now.
 function backToNow() {
   if (!TABLE || !inTable(TABLE, Date.now())) return;
+  FULL = false; lightLabel();
+  { const st = siteNow(); if (ephemAt(TABLE, st.lat, st.lon, st.h, hoursAt(TABLE, Date.now())).sun_el <= 0) S.lights = true; }
   TIME.t0 = Date.now() - S.t * 1000; TIME.live = true; TIME.last = 0;
   if (EPH) EPH = Object.assign({}, EPH, { sun_el: -99 });     // force the next tick to move the sun
   S.warp = 1;
@@ -2903,10 +2906,70 @@ function skyLine() {
   const e = TIME.eph || EPH;
   if (!e) return '';
   const ahead = (simMs() - Date.now()) / 3600e3;
-  const when = TIME.live && Math.abs(ahead) < 0.02
+  const when = FULL ? 'Full light, ' + e.utc + ' UTC'
+    : TIME.live && Math.abs(ahead) < 0.02
     ? 'Live, ' + new Date(simMs()).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' your time'
     : e.utc + ' UTC' + (TIME.live ? ', ' + Math.abs(ahead).toFixed(1) + ' h ' + (ahead > 0 ? 'ahead of' : 'behind') + ' your clock' : '');
   return when + ', sun ' + e.sun_el.toFixed(1) + ' deg ' + (e.sun_el > 0 ? 'up' : 'below') + ', lunar local time ' + fmtLocal(e.local);
+}
+// Full light, for a site in lunar night: jump the clock to the best daylight
+// near now, the highest sun within half a lunation either way. Where the sun
+// never climbs far (near the poles), the highest it gets anywhere in the table,
+// nearest to now. Sun, Earth, ground temperature and power stay real for that
+// moment, and the button or F goes back to real time.
+let FULL = false;
+function bestLight() {
+  const E = TABLE, st = siteNow(), hNow = hoursAt(E, simMs()), last = (E.n - 1) * E.step_h;
+  const el = (tH) => ephemAt(E, st.lat, st.lon, st.h, Math.max(0, Math.min(last, tH))).sun_el;
+  let best = -99, bt = hNow;
+  const span = 14.8 * 24;
+  for (let tH = Math.max(0, hNow - span); tH <= Math.min(last, hNow + span); tH += E.step_h) {
+    const v = el(tH);
+    if (v > best) { best = v; bt = tH; }
+  }
+  if (best < 8) {
+    const all = [];
+    let top = -99;
+    for (let tH = 0; tH <= last; tH += E.step_h) { const v = el(tH); all.push([tH, v]); if (v > top) top = v; }
+    if (top > best + 0.5) {
+      let nd = Infinity;
+      for (const [tH, v] of all) if (v >= top - 0.5 && Math.abs(tH - hNow) < nd) { nd = Math.abs(tH - hNow); bt = tH; best = v; }
+    }
+  }
+  let rt = bt;
+  for (let d = -6; d <= 6; d += 0.5) { const v = el(bt + d); if (v > best) { best = v; rt = bt + d; } }
+  return { ms: msAt(E, Math.max(0, Math.min(last, rt))), el: best };
+}
+let lightBusy = false;
+function toggleLight() {
+  if (!TABLE || lightBusy || !S.running || (EXPLORE ? !XS : !TRIP || TRIP.n !== 0)) return;
+  if (FULL) { backToNow(); return; }
+  const b = bestLight();
+  if (!(b.el > 0)) { alert_('No sunlight reaches this spot at any time from 2026 to 2030'); return; }
+  lightBusy = true;
+  FULL = true;
+  TIME.t0 = b.ms - S.t * 1000; TIME.live = false; TIME.last = 0;
+  const st = siteNow(), e = ephemAt(TABLE, st.lat, st.lon, st.h, hoursAt(TABLE, simMs()));
+  note('Full light: the sun as it stands on ' + e.utc + ' UTC, ' + e.sun_el.toFixed(1) + ' deg up, local time ' + fmtLocal(e.local)
+    + '. Tracing shadows. F for real time');
+  lightLabel();
+  setTimeout(() => {
+    setEphem(e); TIME.eph = e;
+    rebake();
+    updateRockMeshes(true);
+    renderer.shadowMap.needsUpdate = true;
+    if (M.SUN_EL > 3 && S.lights) S.lights = false;
+    lightBusy = false;
+  }, 30);
+}
+function lightLabel() {
+  const b = $('lightBtn');
+  if (!b) return;
+  b.style.display = (EXPLORE ? !!XS : TRIP && TRIP.n === 0) ? '' : 'none';
+  b.querySelector('.hi').textContent = FULL ? '\u25F7' : '\u2600';
+  b.querySelector('.hl').textContent = FULL ? 'Real time' : 'Full light';
+  b.title = FULL ? 'Back to the real sky on your clock (F)' : 'Jump to full daylight at this spot, the highest sun near now (F)';
+  b.classList.toggle('on', FULL);
 }
 // the mini map sits under the power panel and takes the room down to the
 // risk panel; on a phone it is a small square under the power panel
@@ -2974,7 +3037,7 @@ function siteBrief() {
     + '<a href="./" id="xpHome" class="xplink" style="margin-left:18px">Home screen</a></div>';
   const hint = '<p class="hint" style="margin-top:12px">' + (COARSE
     ? 'The pad drives the rover. &minus;1 DAY and +1 DAY move the sun, GLOBE goes back to the globe. Drag to look around, pinch to zoom, tap the battery panel for the power budget.'
-    : '[ and ] move the sun a day (shift for 5 days), N back to now. M goes back to the globe. W A S D drive, Q camera, L lights, E panels, R drill.')
+    : '[ and ] move the sun a day (shift for 5 days), F full light, N back to now. M goes back to the globe. W A S D drive, Q camera, L lights, E panels, R drill.')
     + ' The fine ground follows the rover across the 4 km field.</p>';
   // on a short screen the button comes before the table, so it is on screen without scrolling
   card.innerHTML = head + (innerHeight < 560 ? goRow + specs : specs + goRow) + hint;
@@ -3019,6 +3082,7 @@ function startRun() {
         : 'You start clear of its hardware. NASA asks visitors to keep 3 m from a descent stage, 1 m from everything else')), 4300);
     if (M.SUN_EL <= 0) S.lights = true;
     hud();
+    lightLabel();
     if (MINI) {
       layoutMini();
       requestAnimationFrame(layoutMini); setTimeout(layoutMini, 700);
@@ -3036,6 +3100,7 @@ function startRun() {
     TIME.live = true; TIME.t0 = Date.now();
     setEphem(ephemAt(TABLE, PRISM_SITE.lat, PRISM_SITE.lon, PRISM_SITE.h, hoursAt(TABLE, TIME.t0)));
     rebake();
+    setTimeout(lightLabel, 0);
   } else {
     TRIP = TRIPS[tv - 1] || TRIPS[0];
     TIME.live = false;
@@ -3083,6 +3148,10 @@ function goHome(e) {
     return;
   }
   location.href = location.pathname;
+}
+if ($('lightBtn')) {
+  $('lightBtn').addEventListener('pointerdown', (e) => e.stopPropagation());
+  $('lightBtn').addEventListener('click', (e) => { e.preventDefault(); toggleLight(); });
 }
 if ($('homeBtn')) {
   $('homeBtn').addEventListener('pointerdown', (e) => e.stopPropagation());

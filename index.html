@@ -53,10 +53,21 @@
   #homeBtn.arm{color:var(--warn);border-color:var(--warn)}
   @media (hover:hover) and (pointer:fine){ #homeBtn:hover{color:var(--ink);border-color:var(--acc)} }
   body.cmp #obj .goal{padding:0 26px}
-  body.cmp #homeBtn{left:5px;top:50%;transform:translateY(-50%);padding:2px 6px}
+  body.cmp #homeBtn{left:5px;top:5px;padding:1px 6px;line-height:14px}
   body.cmp #homeBtn .hl{display:none}
   body.cmp #homeBtn.arm .hl{display:inline}
   body.intro #homeBtn, body.feedon #homeBtn{visibility:hidden}
+  /* full light or real time, under the sky line; at the right of the goal on a phone */
+  #lightBtn{margin:7px 0 1px;pointer-events:auto;display:inline-flex;align-items:center;gap:6px;padding:3px 10px;
+    font:inherit;font-size:11px;letter-spacing:.06em;line-height:16px;border-radius:4px;background:transparent;
+    border:1px solid var(--line);color:var(--dim);cursor:pointer;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+  #lightBtn .hi{font-size:13px;line-height:13px;color:#ffd27a}
+  #lightBtn.on{border-color:#ffd27a;color:var(--ink)}
+  #lightBtn:active{color:var(--ink);border-color:var(--acc)}
+  @media (hover:hover) and (pointer:fine){ #lightBtn:hover{color:var(--ink);border-color:var(--acc)} }
+  body.cmp #lightBtn{position:absolute;right:5px;top:5px;margin:0;padding:1px 6px;line-height:14px}
+  body.cmp #lightBtn .hl{display:none}
+  body.intro #lightBtn, body.feedon #lightBtn{visibility:hidden}
   #obj .goal{font-size:15px;letter-spacing:.02em}
   #obj .sub{color:var(--dim);font-size:11px;margin-top:3px}
 
@@ -466,6 +477,7 @@
     <button id="homeBtn" title="Back to the home screen"><span class="hi">&#8962;</span><span class="hl">Home</span></button>
     <div class="goal" id="goalTxt">PRISM</div>
     <div class="sub" id="goalSub">Nobile Rim 2, lunar south pole</div>
+    <button id="lightBtn" style="display:none" title="Jump to full daylight at this spot"><span class="hi">&#9728;</span><span class="hl">Full light</span></button>
     <div id="wp"></div>
     <div id="riskline"></div>
   </div>

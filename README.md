@@ -25,6 +25,7 @@ By default the sky is the real sky at the moment you open the page, on your own 
 * Sun and Earth: JPL DE421 positions every 6 hours from 2026 to 2030, interpolated to the second, seen from the site with lunar curvature.
 * Earth: NASA Blue Marble Next Generation with clouds, turned to the face that is really toward the Moon at that moment and lit by the real sun, so it shows its true phase.
 * Ground: 231 K in sunlight at Nobile Rim 2 (the Prism thermal analysis), the radiative balance of the sun's elevation elsewhere (about 390 K at noon on the equator), 100 K in shadow, 86 K in a PSR, about 95 K at night.
+* **Full light** (or F): a spot on the night side jumps to the highest sun near now at that spot, with the sun, Earth, ground temperature and power all real for that moment. Near the poles, where the sun never climbs far, it picks the highest the sun gets there between 2026 and 2030. **Real time** (or F again) comes back to your clock.
 * N goes back to now. [ and ] move a day, { and } five days.
 
 ## Explore the Moon
@@ -74,7 +75,7 @@ What the sim does with it: the wheels, body and panels are rescaled to the desig
 
 ## Controls
 
-W A S D drive, Space hold, E panels, L lights, R drill, Q front or rear camera, C view (ops), G guide, P power, K save run log (CSV), 1 to 4 time rate, N back to now.
+W A S D drive, Space hold, E panels, L lights, R drill, Q front or rear camera, C view (ops), G guide, P power, K save run log (CSV), 1 to 4 time rate, F full light or real time, N back to now. The Home button at the top goes back to the home screen.
 
 Exploring: M back to the globe, [ and ] move the sun a day, { and } five days.
 
