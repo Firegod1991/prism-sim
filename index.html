@@ -42,6 +42,21 @@
   #br{bottom:12px;right:12px;width:238px}
   #bl{bottom:12px;left:12px;width:300px}
   #obj{top:12px;left:50%;transform:translateX(-50%);width:430px;text-align:center}
+  /* back to the home screen, at the left of the goal line */
+  #obj .goal{padding:0 64px}
+  #homeBtn{position:absolute;left:9px;top:9px;pointer-events:auto;display:flex;align-items:center;gap:5px;
+    padding:3px 8px;font:inherit;font-size:11px;letter-spacing:.06em;line-height:16px;border-radius:4px;
+    background:transparent;border:1px solid var(--line);color:var(--dim);cursor:pointer;touch-action:manipulation;
+    user-select:none;-webkit-user-select:none}
+  #homeBtn .hi{font-size:14px;line-height:14px}
+  #homeBtn:active{color:var(--ink);border-color:var(--acc)}
+  #homeBtn.arm{color:var(--warn);border-color:var(--warn)}
+  @media (hover:hover) and (pointer:fine){ #homeBtn:hover{color:var(--ink);border-color:var(--acc)} }
+  body.cmp #obj .goal{padding:0 26px}
+  body.cmp #homeBtn{left:5px;top:50%;transform:translateY(-50%);padding:2px 6px}
+  body.cmp #homeBtn .hl{display:none}
+  body.cmp #homeBtn.arm .hl{display:inline}
+  body.intro #homeBtn, body.feedon #homeBtn{visibility:hidden}
   #obj .goal{font-size:15px;letter-spacing:.02em}
   #obj .sub{color:var(--dim);font-size:11px;margin-top:3px}
 
@@ -448,6 +463,7 @@
 </div>
 <div id="hud">
   <div class="panel" id="obj">
+    <button id="homeBtn" title="Back to the home screen"><span class="hi">&#8962;</span><span class="hl">Home</span></button>
     <div class="goal" id="goalTxt">PRISM</div>
     <div class="sub" id="goalSub">Nobile Rim 2, lunar south pole</div>
     <div id="wp"></div>

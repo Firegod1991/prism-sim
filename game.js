@@ -2490,9 +2490,11 @@ function finish(won, why) {
       + '<p>' + (why || '') + '</p><table>' + rows.filter((r) => !/PSR trip|Holes drilled|range from the lander/.test(r[0]))
         .map((r) => '<tr><td>' + r[0] + '</td><td>' + r[1] + '</td></tr>').join('') + '</table>'
       + '<div style="margin-top:20px;display:flex;gap:10px;flex-wrap:wrap"><button id="again">Land again</button>'
-      + '<button id="globe">Back to the globe</button><button id="savelog">Save run log (CSV)</button></div></div>';
+      + '<button id="globe">Back to the globe</button><button id="savelog">Save run log (CSV)</button>'
+      + '<button id="home">Home screen</button></div></div>';
     $('again').onclick = () => location.reload();
     $('globe').onclick = toGlobe;
+    $('home').onclick = () => { location.href = location.pathname; };
     $('savelog').onclick = saveRunLog;
     return;
   }
@@ -2508,9 +2510,11 @@ function finish(won, why) {
     '<table>' + risk + '</table>' +
     '<div style="margin-top:20px;display:flex;gap:10px;flex-wrap:wrap">' +
     (won ? '<button id="explore">Explore the whole Moon</button>' : '') +
-    '<button id="again">Run it again</button><button id="savelog">Save run log (CSV)</button></div>' +
+    '<button id="again">Run it again</button><button id="savelog">Save run log (CSV)</button>' +
+    '<button id="home">Home screen</button></div>' +
     '</div>';
   $('again').onclick = () => location.reload();
+  $('home').onclick = () => { location.href = location.pathname; };
   $('savelog').onclick = saveRunLog;
   if ($('explore')) $('explore').onclick = () => openExplorer();
 }
@@ -2966,7 +2970,8 @@ function siteBrief() {
     + heritageRow()
     + '</div>';
   const goRow = '<div style="margin:14px 0 4px"><button id="go" disabled>Land and drive</button><span id="loadMsg" style="margin-left:14px;color:var(--dim)"></span>'
-    + '<a href="#" id="xpBack" class="xplink" style="margin-left:18px">Back to the globe</a></div>';
+    + '<a href="#" id="xpBack" class="xplink" style="margin-left:18px">Back to the globe</a>'
+    + '<a href="./" id="xpHome" class="xplink" style="margin-left:18px">Home screen</a></div>';
   const hint = '<p class="hint" style="margin-top:12px">' + (COARSE
     ? 'The pad drives the rover. &minus;1 DAY and +1 DAY move the sun, GLOBE goes back to the globe. Drag to look around, pinch to zoom, tap the battery panel for the power budget.'
     : '[ and ] move the sun a day (shift for 5 days), N back to now. M goes back to the globe. W A S D drive, Q camera, L lights, E panels, R drill.')
@@ -3064,6 +3069,25 @@ if (GLOBE) {
   });
 }
 if ($('xpTitle')) $('xpTitle').onclick = (e) => { e.preventDefault(); location.href = location.pathname + '?globe'; };
+// Home: back to the title screen. Mid run it asks for a second press first, so a
+// stray tap does not throw away a drive.
+function goHome(e) {
+  if (e) e.preventDefault();
+  const b = $('homeBtn');
+  const busy = S.running && !S.over && (S.odo > 2 || S.t > 60);
+  if (busy && b && !b.classList.contains('arm')) {
+    b.classList.add('arm');
+    b.querySelector('.hl').textContent = 'Leave run?';
+    clearTimeout(goHome.t);
+    goHome.t = setTimeout(() => { b.classList.remove('arm'); b.querySelector('.hl').textContent = 'Home'; }, 3000);
+    return;
+  }
+  location.href = location.pathname;
+}
+if ($('homeBtn')) {
+  $('homeBtn').addEventListener('pointerdown', (e) => e.stopPropagation());
+  $('homeBtn').addEventListener('click', goHome);
+}
 function openDesign(e) {
   if (e) e.preventDefault();
   import('./design.js').then((m) => m.openDesigner(DESIGN));
