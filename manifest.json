@@ -1,0 +1,24 @@
+{
+  "name": "PRISM lunar rover simulator",
+  "short_name": "Prism",
+  "description": "Drive a lunar rover on real LRO terrain: a PSR trip at Nobile Rim 2, or land anywhere on the Moon and test your own rover design.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#05070b",
+  "theme_color": "#05070b",
+  "icons": [
+    {
+      "src": "assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
