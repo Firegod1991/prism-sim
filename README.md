@@ -73,9 +73,27 @@ The checks update as you type: weight, usable battery, bus voltage, panel output
 
 What the sim does with it: the wheels, body and panels are rescaled to the design; traction, slip, stall, climbing and belly strikes use its numbers; power is itemized loads plus distribution loss against the array through the regulator, into a battery with real energy, losses, depth of discharge and charge temperature limits; the warm box is one thermal node with MLI, heat pipes to a radiator, a thermostatic switch, a backup cooler and heaters.
 
+## Soil, tracks and rocks
+
+The wheels press real tracks into the regolith. A physics core written in Rust and built to WebAssembly (`assets/core.json`, loaded by `core.js`) runs a soil contact model under the rover: every 2 cm of soil carries the Bekker and Wong pressure for its sinkage, shears by Janosi and Hanamoto, and keeps its plastic sinkage as the track, with the pushed out soil heaped into berms beside it. The rover rides at the static sinkage the soil predicts for its wheel load (about 16 mm for Prism on Lunar Sourcebook soil, inside the 10 to 20 mm that Lunokhod, Yutu and Yutu-2 tracks suggest for that load).
+
+Rocks within a couple of metres of the rover become rigid bodies with the same shape that is drawn, 2400 kg/m³, sitting in their own pits. A wheel that climbs one presses it into the soil; one in front of a wheel gets shoved or knocked loose. Moved rocks stay where they end up, and the wheels feel them there.
+
+Tracks are drawn from the soil itself (`tracks.js`): the terrain shader bends its normals with the deformation, darkens pressed soil the way rover tracks look dark in orbital images, and ray marches toward the sun through the deformation, so at the pole's low sun the ruts and berms shade each other. Sunlight across the terrain was already ray marched to the horizon for every vertex.
+
+## Solar wings
+
+Each panel hangs on two pin hinges at a rear corner and is swung by its own screw actuator: a gearmotor beside a 1 mm lead screw, pinned to the body 250 mm forward of and 150 mm inboard of the hinge, pushing a lug 100 mm out along the panel (`wings.js`). The pin to pin length runs from 212 mm stowed to 354 mm at 90 deg, and the drawn actuator turns about its body pin while its nut tube slides out, so the wing's angle always comes from the screw. One motor runs at a time: the left wing opens, then the right, about 40 s each. The rover will not drive until both STOWED switches are made.
+
+A dust brush rides rails above and below the cells. B sends it out from the hinge edge with its soft strip on the glass and brings it back lifted. Dust is kept in 5 mm strips along each panel, so a brushed column shows clean while the rest stays grey. The cells are taken as eight strings of 16 along the panel with a bypass diode per string, so a panel follows its dirtiest column, and the brush shades the column it is over while it moves. The sim shows why the stroke length matters: 1,240 mm leaves the last 35 mm of cells unswept.
+
+## Light
+
+The sun's glare only shows as much as its disc can be seen from the camera, traced over the terrain, so a sun behind a ridge or below the horizon does not shine through the ground. Past the edge of the terrain the Moon is carried on as a sphere, so a sun below the horizon does not light far rims either. Full light picks the highest sun that actually reaches the rover where it stands, not just the highest sun in the sky.
+
 ## Controls
 
-W A S D drive, Space hold, E panels, L lights, R drill, Q front or rear camera, C view (ops), G guide, P power, K save run log (CSV), 1 to 4 time rate, F full light or real time, N back to now. The Home button at the top goes back to the home screen.
+W A S D drive, Space hold, E panels, B brush the panels, L lights, R drill, Q front or rear camera, C view (ops), G guide, P power, K save run log (CSV), 1 to 4 time rate, F full light or real time, N back to now. The Home button at the top goes back to the home screen.
 
 Exploring: M back to the globe, [ and ] move the sun a day, { and } five days.
 

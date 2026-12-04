@@ -45,7 +45,10 @@ export const FIELDS = [
   ['Solar', 'solar.regulator_eff', 'Array regulator efficiency', '', 0.96, 0.5, 1, 'DS: AAC Clyde Space STARBUCK range, array regulation over 96 percent'],
   ['Solar', 'solar.hinge_deg', 'Panel deploy angle', 'deg', 90, 0, 180, 'Prism: hinged at the rear, swing out 90 deg when parked'],
   ['Solar', 'solar.hinge_W', 'Hinge motor power while moving', 'W', 10, 0, 200, 'Prism power budget'],
-  ['Solar', 'solar.hinge_s', 'Time to open or stow', 's', 40, 1, 600, 'Prism: about 40 s'],
+  ['Solar', 'solar.hinge_s', 'Time to open or stow one wing', 's', 40, 1, 600, 'Prism sketch: 141 mm of travel on a 1 mm lead, about 40 s'],
+  ['Solar', 'solar.brush_W', 'Brush motor power while moving', 'W', 7, 0, 200, 'Prism: 0.25 A at 28 V running allocation'],
+  ['Solar', 'solar.brush_mm_s', 'Brush speed', 'mm/s', 20, 1, 500, 'Assumed: the 1,240 mm stroke inside a 90 s move time out'],
+  ['Solar', 'solar.brush_eff', 'Dust one brush pass takes off', '', 0.8, 0, 1, 'Assumed, TBR by bench test: recovered power after 50 passes'],
 
   ['Battery', 'battery.cells', 'Cells', '', 480, 1, 20000, 'Prism: two strings of 8S30P'],
   ['Battery', 'battery.cell_Wh', 'Energy per cell', 'Wh', 12.5, 0.5, 1000, 'DS: LG INR18650 M36T, 12.50 Wh nominal, 12.10 Wh minimum. A 6.3 kWh total would use the 3.6 Ah rating'],

@@ -222,6 +222,53 @@ const DETAIL_NORMAL = `
 	mapN.xy *= normalScale;
 `;
 
+// Wheel tracks from the soil physics: the deformation (metres, 2 cm texels, a
+// window that follows the rover) bends the normals, darkens pressed soil, and
+// is ray marched toward the sun so ruts and berms shade each other.
+export const trackUniforms = {
+  uTrack: { value: null },
+  uTrackWin: { value: new THREE.Vector4(0, 0, 1, 0) },
+  uTrackN: { value: 1024 },
+  uSunW: { value: new THREE.Vector3(0, 1, 0) },
+};
+const TRACK_PARS = `
+uniform sampler2D uTrack;
+uniform vec4 uTrackWin;
+uniform float uTrackN;
+uniform vec3 uSunW;
+varying vec3 vTrkW;
+`;
+const TRACK_FRAG = `
+	float trkShade = 1.0;
+	{
+		vec2 sp = vec2( vTrkW.x, -vTrkW.z );
+		vec2 tuv = ( sp - uTrackWin.xy ) / uTrackWin.z;
+		float dcam = length( vViewPosition );
+		if ( uTrackWin.w > 0.5 && dcam < 80.0 && tuv.x > 0.001 && tuv.y > 0.001 && tuv.x < 0.999 && tuv.y < 0.999 ) {
+			float e = 1.0 / uTrackN, ts = uTrackWin.z * e;
+			float d0 = texture2D( uTrack, tuv ).r;
+			float gx = ( texture2D( uTrack, tuv + vec2( e, 0.0 ) ).r - texture2D( uTrack, tuv - vec2( e, 0.0 ) ).r ) / ( 2.0 * ts );
+			float gy = ( texture2D( uTrack, tuv + vec2( 0.0, e ) ).r - texture2D( uTrack, tuv - vec2( 0.0, e ) ).r ) / ( 2.0 * ts );
+			float fade = 1.0 - smoothstep( 40.0, 80.0, dcam );
+			normal = normalize( normal + ( viewMatrix * vec4( -gx, 0.0, gy, 0.0 ) ).xyz * fade );
+			diffuseColor.rgb *= 1.0 - 0.16 * smoothstep( 0.0008, 0.006, abs( d0 ) ) * fade;
+			vec2 sd = vec2( uSunW.x, -uSunW.z );
+			float hz = length( sd );
+			if ( hz > 1e-4 && uSunW.y > -0.02 ) {
+				vec2 dir = sd / hz;
+				vec3 nW = inverseTransformDirection( normalize( vNormal ), viewMatrix );
+				float rise = uSunW.y / hz + ( nW.x * dir.x - nW.z * dir.y ) / max( nW.y, 0.2 );
+				float occ = 0.0;
+				for ( int k = 1; k <= 16; k ++ ) {
+					float s = float( k ) * 1.6;
+					occ = max( occ, texture2D( uTrack, tuv + dir * e * s ).r - d0 - s * ts * rise );
+				}
+				trkShade = mix( 1.0, 1.0 - smoothstep( 0.0, 0.0025, occ ), fade );
+			}
+		}
+	}
+`;
+
 /**
  * Terrain material: standard PBR for the specular side, lunar diffuse, and three
  * octaves of the same detail map so the tiling never reads.
@@ -243,6 +290,13 @@ export function lunarMaterial(opts = {}) {
   };
   m.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, m.userData.uniforms);
+    if (opts.tracks) {
+      Object.assign(sh.uniforms, trackUniforms);
+      sh.vertexShader = 'varying vec3 vTrkW;\n' + sh.vertexShader.replace('#include <begin_vertex>',
+        '#include <begin_vertex>\n\tvTrkW = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
+      sh.fragmentShader = TRACK_PARS + sh.fragmentShader;
+      sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', TRACK_FRAG + '\n#include <emissivemap_fragment>');
+    }
     if (opts.bakedShade) {
       sh.vertexShader = '#define PRISM_BAKED_SHADE\nattribute float aShade;\n'
         + 'varying float vShade;\n' + sh.vertexShader.replace(
@@ -258,7 +312,7 @@ export function lunarMaterial(opts = {}) {
       sh.fragmentShader = expand(sh.fragmentShader, 'lights_fragment_begin');
       sh.fragmentShader = patch(sh.fragmentShader, RE_DIRLIGHT,
         'getDirectionalLightInfo( directionalLight, directLight );\n'
-        + '\t\tdirectLight.color *= vShade;', 'baked shade');
+        + '\t\tdirectLight.color *= vShade' + (opts.tracks ? ' * trkShade' : '') + ';', 'baked shade');
     }
     sh.fragmentShader = patch(sh.fragmentShader, RE_DIFFUSE, LUNAR_DIFFUSE, 'terrain diffuse');
     if (opts.map) {
@@ -275,7 +329,7 @@ export function lunarMaterial(opts = {}) {
     }
   };
   m.customProgramCacheKey = () => 'lunar' + (opts.map ? 'd' : '')
-    + (opts.bakedShade ? 's' : '');
+    + (opts.bakedShade ? 's' : '') + (opts.tracks ? 't' : '');
   return m;
 }
 

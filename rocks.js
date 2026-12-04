@@ -23,7 +23,7 @@
  */
 import * as THREE from 'three';
 
-const N_SHAPE = [2.6, 3.8, 5.5];   // superellipse exponents: rounded, subangular, blocky
+export const N_SHAPE = [2.6, 3.8, 5.5];   // superellipse exponents: rounded, subangular, blocky
 const D_MIN = 0.04;                // 4 cm across, about 2 cm tall: the smallest obstacle the design plans for
 const D_SPLIT = 0.20;              // small rocks in 2 m cells, larger ones in 8 m cells
 const D_MAX = 4.0;
@@ -101,9 +101,43 @@ export function createRocks({ k, terrainH, exclude }) {
         h: D * (0.35 + 0.25 * rnd()), rot, c: Math.cos(rot), s: Math.sin(rot),
         z: terrainH(sx, -sy), v: (rnd() * 3) | 0 });
     }
+    // a numeric id per rock (cell key and place in the cell), and any move the
+    // soil physics made, kept across cache refills
+    list.forEach((r, m) => {
+      r.id = key * 1000 + m;
+      const o = moved.get(r.id);
+      if (o) Object.assign(r, o);
+    });
     if (cache.size > 60000) cache.clear();
     cache.set(key, list);
     return list;
+  }
+
+  // Moved rocks: the physics gives a rock's new base centre and rotation
+  // (quaternion in its z up frame). The footprint follows its new heading.
+  const moved = new Map();
+  function byId(id) {
+    const key = Math.floor(id / 1000), m = id - key * 1000;
+    const big = key % 2, rest = (key - big) / 2;
+    const i = Math.floor(rest / 100000) - 50000, j = rest % 100000 - 50000;
+    return cell(i, j, big === 1)[m] || null;
+  }
+  function move(id, pos, q) {
+    const r = byId(id);
+    if (!r) return null;
+    // heading of the rock's a axis, and the same rotation in the y up frame
+    const [x, y, z, w] = q;
+    const fx = 1 - 2 * (y * y + z * z), fy = 2 * (x * y + w * z);
+    const rot = Math.atan2(fy, fx);
+    const k = Math.SQRT1_2;
+    // y up frame: conjugate by the quarter turn about x that takes y up to z up
+    const qc = [k, 0, 0, k], qi = [-k, 0, 0, k];
+    const mul = (a, b) => [a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+      a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]];
+    const o = { sx: pos[0], sy: pos[1], z: pos[2], rot, c: Math.cos(rot), s: Math.sin(rot), q: mul(mul(qi, q), qc) };
+    moved.set(id, o);
+    Object.assign(r, o);
+    return r;
   }
 
   // height of rock surface above the terrain datum at a point, or -Infinity
@@ -164,7 +198,7 @@ export function createRocks({ k, terrainH, exclude }) {
     return out;
   }
 
-  return { k, q, Ncum, surfH, hit, near, rockTop };
+  return { k, q, Ncum, surfH, hit, near, rockTop, byId, move, moved };
 }
 
 // Unit rock: a superellipsoid dome (flat top, steep sides) with a little buried

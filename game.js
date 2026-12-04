@@ -9,14 +9,17 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { ROVER_GLB, LANDER_GLB } from './models.js';
+import { Wings, WING, linkage } from './wings.js';
 import { createOps, NISA } from './ops.js';
-import { createRocks, rockGeometries } from './rocks.js';
+import { createRocks, rockGeometries, N_SHAPE } from './rocks.js';
+import { Core } from './core.js';
+import { Tracks } from './tracks.js';
 import { buildSite, ephemAt, hoursAt, msAt, inTable, surfaceK } from './site.js';
 import { loadDesign, isPrism } from './rover.js';
 import { addHeritage, keepFor } from './heritage.js';
 import { createMinimap } from './minimap.js';
 import { makeRegolithMap, makeFoilMap, lunarMaterial, applyLunarDiffuse,
-         buildComposer, sunVis, applySunVisibility, applyInstanceSun, patchLog } from './look.js';
+         buildComposer, sunVis, applySunVisibility, applyInstanceSun, patchLog, trackUniforms } from './look.js';
 
 // ---------------------------------------------------------------------------
 // The rover comes from a design (rover.js): Prism unless the player loaded
@@ -76,6 +79,9 @@ const M = {
   HINGE_DEG: D.solar.hinge_deg,
   P_HINGE: D.solar.hinge_W,
   HINGE_S: D.solar.hinge_s,
+  P_BRUSH: D.solar.brush_W,
+  BRUSH_V: D.solar.brush_mm_s / 1000,
+  BRUSH_EFF: D.solar.brush_eff,
 
   // battery: the cells hold E_NOM; the bottom (1 minus DoD) is never used; what
   // reaches the bus is that window times the discharge efficiency (BATT_WH)
@@ -198,6 +204,7 @@ if (EXPLORE) {
 // ---------------------------------------------------------------------------
 // state
 // ---------------------------------------------------------------------------
+let SINK = 0.008;                // m the rover rides into the soil (set by the soil physics once it runs)
 const S = {
   t: 0, warp: 10, running: false, over: false,
   x: 0, z: 0, yaw: 0, speed: 0, odo: 0,
@@ -206,7 +213,7 @@ const S = {
   ecell: M.E_NOM,                  // Wh held in the cells
   sw: 1, tecOn: false, trad: 280,  // radiator switch closed, backup cooler off, radiator K
   busW: 0, battW: 0, charging: true, chgWhy: '', inboxW: 0, pipeW: 0, mliW: 0, cold: 1,
-  panels: 0, panelTarget: 0,       // 0 stowed, 1 deployed
+  panels: 0, mechW: 0,             // wings: 0 stowed to 1 open; wing motor power
   lights: false, cam: 0,           // 0 front NISA, 1 rear NISA
   slip: 0, wheelTq: 0, mobW: 0, fReq: 0, wob: 0, holeT: 0, depths: [],
   drill: 0, drilling: false, drillDepth: 0, drillJam: false, drillHard: false,
@@ -219,6 +226,13 @@ const S = {
   flags: {}, worst: {},
   log: [],
 };
+
+// The two solar wings: screw actuators, brushes, end switches and the stow
+// interlock (wings.js, from the Prism sketch "Panel hinge and brush").
+const WINGS = new Wings({ openDeg: M.HINGE_DEG, hingeS: M.HINGE_S, hingeW: M.P_HINGE,
+  brushW: M.P_BRUSH, brushV: M.BRUSH_V, brushEff: M.BRUSH_EFF });
+const cellMats = [[], []];
+let PANE = 1;                    // panel stretch along its length for a design with more or fewer cells
 
 const PHASES = [
   { g: 'Clear the landing pad',
@@ -338,6 +352,17 @@ scene.add(sunDisc);
   halo.frustumCulled = false;
   scene.add(halo);
   var sunHalo = halo;
+}
+let sunSeen = 0, sunSeenT = 0;
+// How much of the sun's disc an eye at p can see, 0 to 1: the top, middle and
+// bottom of the disc, each a ray over the heightfield toward the sun.
+function sunSeenAt(p) {
+  if (!HF || !(M.SUN_EL > -8)) return 0;
+  let n = 0;
+  for (const d of [-0.0046, 0, 0.0046]) {
+    if (!blocked(p.x, -p.z, p.y, SUN_STEP_X, SUN_STEP_Y, Math.tan(M.SUN_EL * DEG + d), 1.04)) n++;
+  }
+  return n / 3;
 }
 
 // Earth, low over the horizon as it is from the south pole, lit by the same sun
@@ -537,12 +562,19 @@ const anyH = (sx, sy) => terrainH(sx, -sy);
 // Is the line from a point toward a direction blocked by terrain? Marches out to
 // the far field's edge, about 20 km, in growing steps.
 function blocked(sx, sy, z0, dx, dy, rise, growth) {
+  let last = null, dl = 0;
   for (let d = 2.5; d <= 21000; d *= growth) {
     const hh = anyH(sx + dx * d, sy + dy * d);
-    if (hh < -900) return false;
+    if (hh < -900) break;
     if (hh > z0 + rise * d) return true;
+    last = hh; dl = d;
   }
-  return false;
+  // Past the edge of the terrain the Moon goes on as a sphere. A ray that dips
+  // below the horizontal meets its limb unless it leaves the terrain high above
+  // the ground there (the heights already carry the curvature), so a sun below
+  // the horizon does not light the far rims through the edge of the map.
+  if (rise >= 0 || last === null) return false;
+  return rise < -Math.sqrt(2 * Math.max(0, z0 + rise * dl - last) / 1737400);
 }
 
 /**
@@ -566,18 +598,18 @@ function sunFrac(sx, sy, z0) {
 const _pq = new THREE.Quaternion(), _pn = new THREE.Vector3(), _pc = new THREE.Vector3();
 function panelPower() {
   rover.updateMatrixWorld(true);
-  const dust = Math.min(S.dust, 0.9);
   const area = M.CELLS * M.CELL_A;
   let total = 0;
   for (const [k, t] of [[0, 'L'], [1, 'R']]) {
-    const node = nodes['Cells_' + t];
+    const node = nodes['Hinge_' + t];
     node.getWorldQuaternion(_pq);
     _pn.set(0, 0, t === 'L' ? -1 : 1).applyQuaternion(_pq);
-    _pc.set(0.66, 0, t === 'L' ? -0.0105 : 0.0105);
+    _pc.set(0.66, 0, t === 'L' ? -0.0285 : 0.0285);
     node.localToWorld(_pc);
     const cosI = _pn.dot(sunDir);
     const lit = cosI > 0 ? sunFrac(_pc.x, -_pc.z, _pc.y) : 0;
-    const w = M.SOLAR * area * M.EFF * Math.max(0, cosI) * lit * (1 - dust);
+    // dust column by column, and the brush's shadow while it is over the cells
+    const w = M.SOLAR * area * M.EFF * Math.max(0, cosI) * lit * WINGS.factor(k, cosI > 0);
     const P = S.pan[k];
     P.inc = Math.acos(Math.max(-1, Math.min(1, cosI))) / DEG;
     P.lit = lit; P.w = w; P.cos = cosI;
@@ -597,7 +629,7 @@ function cellV(soc) {
 function powerCard() {
   const r = (k, v) => '<div class="row"><span class="k">' + k + '</span><b>' + v + '</b></div>';
   const w = (x) => x.toFixed(1) + ' W', c = (k) => (k - 273.15).toFixed(1) + ' °C';
-  const tx = S.link > 0.5 && S.buffer > 0.01, hinging = Math.abs(S.panelTarget - S.panels) > 1e-4;
+  const tx = S.link > 0.5 && S.buffer > 0.01;
   const area = M.CELLS * M.CELL_A, pan = S.pan[0].w + S.pan[1].w;
   const sci = S.sciW || 0;
   const soc = S.ecell / M.E_NOM;
@@ -609,7 +641,7 @@ function powerCard() {
     + r('&eta;, panel, clean', (M.EFF * 100).toFixed(1) + ' %')
     + r('cos &theta;, left / right', S.pan[0].cos.toFixed(3) + ' / ' + S.pan[1].cos.toFixed(3))
     + r('Sunlit, left / right', S.pan[0].lit.toFixed(2) + ' / ' + S.pan[1].lit.toFixed(2))
-    + r('Dust on the glass', (S.dust * 100).toFixed(1) + ' %')
+    + r('Dust on the glass, left / right', (WINGS.dustLoss(0) * 100).toFixed(1) + ' / ' + (WINGS.dustLoss(1) * 100).toFixed(1) + ' %')
     + r('Panels, left / right', w(S.pan[0].w) + ' / ' + w(S.pan[1].w))
     + r('At the bus, regulator ' + (M.REG_EFF * 100).toFixed(0) + ' %', w(pan * M.REG_EFF))
     + r('Generated this run', S.genWh.toFixed(1) + ' Wh')
@@ -619,7 +651,7 @@ function powerCard() {
     + r('Cameras and lights', w((S.drilling ? 0 : M.P_CAMERA) + (S.lights ? M.P_LIGHTS : 0)))
     + r('Mobility', w(S.mobW))
     + r('Drill and instruments', w(Math.max(0, sci)))
-    + r('Panel hinge motor', w(hinging ? M.P_HINGE : 0))
+    + r('Wing motor, hinge or brush, one at a time', w(S.mechW))
     + r('Heater / backup cooler', w(S.heater) + ' / ' + w(S.tec))
     + r('Distribution loss, ' + (M.PDU_LOSS * 100).toFixed(1) + ' %', w(S.loadW * M.PDU_LOSS / (1 + M.PDU_LOSS)))
     + r('Total', w(S.loadW))
@@ -782,7 +814,7 @@ function buildTerrain() {
   g.setIndex(new THREE.BufferAttribute(idx, 1));
   g.computeVertexNormals();
   const mesh = new THREE.Mesh(g, lunarMaterial({
-    map: regolith, normalScale: 0.60, bakedShade: true }));
+    map: regolith, normalScale: 0.60, bakedShade: true, tracks: true }));
   mesh.receiveShadow = true;
   mesh.castShadow = false;
   scene.add(mesh);
@@ -1195,12 +1227,20 @@ async function boot() {
         continue;
       }
       o.position.x *= sx; o.position.z *= sz;
-      o.position.y = M.CLEAR + (o.position.y - MODEL.CLEAR) * sy;
-      if (n.startsWith('Hinge_')) {
-        // panels keep their height and stretch to the cell area on the design
-        for (const ch of o.children) { ch.scale.x *= pane; ch.position.x *= pane; }
+      if (n.startsWith('WingMount_')) {
+        // A wing keeps its cell face 60 mm above the wheel crown, so it rises
+        // with the wheel size, and its panel stretches to the cell area on the
+        // design. The hinge, lug and actuator keep their size.
+        o.position.y = 2 * M.WHEEL_R + (o.position.y - 2 * MODEL.R);
+        const hinge = o.children.find((c) => c.name.startsWith('Hinge_'));
+        if (hinge) for (const ch of hinge.children) {
+          if (ch.name.startsWith('Knuckles_') || ch.name.startsWith('Brush_')) continue;
+          ch.scale.x *= pane;
+        }
+        PANE = pane;
         continue;
       }
+      o.position.y = M.CLEAR + (o.position.y - MODEL.CLEAR) * sy;
       o.scale.x *= sx; o.scale.y *= sy; o.scale.z *= sz;
     }
   }
@@ -1229,6 +1269,17 @@ async function boot() {
     }
     applySunVisibility(mt);
   });
+  // each cell column gets its own material, so its dust can differ from its neighbours'
+  for (let k = 0; k < 2; k++) for (let i = 0; i < WING.COLS; i++) {
+    const m = nodes['Cells_' + 'LR'[k] + '_' + String(i).padStart(2, '0')];
+    if (!m) continue;
+    const c = m.material.clone();
+    c.userData = { tuned: true, base: (m.material.userData.base || m.material.color).clone() };
+    applySunVisibility(c);
+    m.material = c;
+    cellMats[k].push(c);
+  }
+  poseWings();
 
   // Two Sierra Space LED lights on the front of the chassis, offset from the
   // lenses to limit dust backscatter. 4.3 W each. The beam angle is not
@@ -1346,6 +1397,7 @@ function buildRockMeshes() {
 }
 const _rm = new THREE.Matrix4(), _rq = new THREE.Quaternion(), _rs = new THREE.Vector3(), _rp = new THREE.Vector3();
 const _ry = new THREE.Vector3(0, 1, 0), _rc = new THREE.Color();
+const ROCK_SLOT = new Map();     // rock id -> [shape, instance] as drawn now
 function updateRockMeshes(force) {
   if (!ROCKS || !rockMeshes.length) return;
   const sx = S.x, sy = -S.z;
@@ -1363,11 +1415,13 @@ function updateRockMeshes(force) {
   const cap = COARSE ? 7000 : 20000;
   if (list.length > cap) { list.sort((a, b) => d2(a) - d2(b)); list.length = cap; }
   const counts = [0, 0, 0];
+  ROCK_SLOT.clear();
   for (const r of list) {
     const m = rockMeshes[r.v], i = counts[r.v];
     if (i >= 7000) continue;
     _rp.set(r.sx, r.z, -r.sy);
-    _rq.setFromAxisAngle(_ry, r.rot);
+    if (r.q) _rq.set(r.q[0], r.q[1], r.q[2], r.q[3]); else _rq.setFromAxisAngle(_ry, r.rot);
+    ROCK_SLOT.set(r.id, [r.v, i]);
     _rs.set(r.a, r.h, r.b);
     _rm.compose(_rp, _rq, _rs);
     m.setMatrixAt(i, _rm);
@@ -1384,6 +1438,100 @@ function updateRockMeshes(force) {
     m.instanceColor.needsUpdate = true;
   });
   S.rocksDrawn = counts[0] + counts[1] + counts[2];
+}
+
+// ---------------------------------------------------------------------------
+// soil physics: the wheels press tracks into deformable regolith and push or
+// press the rocks they meet. A Rust core (WebAssembly) runs a soil contact
+// model (Bekker and Wong pressure, Janosi shear, plastic sinkage kept as the
+// track, berms beside it) and rigid body rocks; this simulator still drives
+// the rover, and the core follows its wheels.
+// ---------------------------------------------------------------------------
+let SOIL = null, TRACKS = null, soilRocks = null, soilTried = false, soilRockT = 0, soilPoseT = 0, soilCompressed = false;
+function prismToml() {
+  const hw = M.TRACK / 2, hl = M.WHEELBASE / 2, R = M.WHEEL_R, piv = M.CLEAR + 0.045;
+  const by = hw - MODEL.BEAM_IN, wm = 2.0, bm = 5.0, cm = Math.max(20, M.MASS - 4 * wm - 2 * bm);
+  const f = (v) => Number(v).toFixed(4);
+  const link = (n, y) => `[[link]]\nname = "${n}"\nparent = "chassis"\npivot_m = [0.0, ${f(y)}, ${f(piv)}]\naxis = [0.0, 1.0, 0.0]\n`
+    + `mass_kg = ${f(bm)}\nsize_m = [${f(2 * hl)}, 0.04, 0.05]\ncenter_m = [0.0, ${f(y)}, ${f(piv - 0.03)}]\nlimit_deg = [-30.0, 30.0]\n`;
+  const wheel = (n, p, x, y) => `[[wheel]]\nname = "${n}"\nparent = "${p}"\naxle_m = [${f(x)}, ${f(y)}, ${f(R)}]\n`
+    + `radius_m = ${f(R)}\nwidth_m = ${f(M.WHEEL_W)}\nmass_kg = ${f(wm)}\n`;
+  return `name = "${(DESIGN.name || 'Prism').replace(/"/g, '')}"\n[drive]\nmax_speed_mps = ${f(M.SPEED)}\nmax_turn_dps = ${f(M.TURN)}\n`
+    + `max_torque_nm = ${f(Math.max(1, M.GEAR_TQ))}\n[chassis]\nmass_kg = ${f(cm)}\nsize_m = [${f(M.BODY_L)}, ${f(M.BODY_W)}, ${f(M.BODY_H)}]\n`
+    + `center_m = [0.0, 0.0, ${f(M.CLEAR + M.BODY_H / 2)}]\n` + link('beam_L', by) + link('beam_R', -by)
+    + `[[differential]]\nlinks = ["beam_L", "beam_R"]\nstiffness_nm_per_rad = 3000.0\ndamping_nms_per_rad = 80.0\n`
+    + wheel('FL', 'beam_L', hl, hw) + wheel('FR', 'beam_R', hl, -hw) + wheel('RL', 'beam_L', -hl, hw) + wheel('RR', 'beam_R', -hl, -hw);
+}
+async function startSoil() {
+  soilTried = true;
+  try {
+    const j = await (await fetch('assets/core.json')).json();
+    const bin = atob(j.wasm_b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const site = { start: { x: S.x, y: -S.z, heading_deg: 90, utc: '2029-03-21T12:00:00Z' } };
+    SOIL = await Core.load(bytes, (x, y) => terrainH(x, -y), site, null, prismToml(), S.x, -S.z, 90);
+    SINK = SOIL.hostMode();
+    soilRocks = ROCKS;
+    TRACKS = new Tracks(renderer, SOIL, COARSE ? 512 : 1024);
+    trackUniforms.uTrack.value = TRACKS.tex;
+    trackUniforms.uTrackN.value = TRACKS.n;
+    trackUniforms.uTrackWin.value = TRACKS.win;
+    placeRover(true);
+  } catch (e) {
+    console.warn('soil physics off: ' + (e && e.message ? e.message : e));
+    SOIL = null;
+  }
+}
+// a new site or a new rover design: start the soil again
+function resetSoil() {
+  if (!SOIL) return;
+  try {
+    SOIL.reset(S.x, -S.z, 90, null, prismToml());
+    SINK = SOIL.hostMode();
+    soilRocks = ROCKS;
+    TRACKS.ti0 = null;
+  } catch (e) { console.warn('soil reset: ' + e.message); }
+}
+// after the frame's simulation steps: move the core's rover to where this one is
+function soilTick(simDt) {
+  if (!SOIL || !rover || !S.wc[0] || S.wc[0].px === undefined) return;
+  if (soilRocks !== ROCKS) resetSoil();
+  const p = [S.x, -S.z, S.yTarget + SINK, -S.yaw, S.pitch, S.roll, -(S.beamL || 0), -(S.beamR || 0)];
+  for (const w of S.wc) p.push(w.px, -w.pz, w.zc);
+  // physics in real time up to 80 steps a frame; faster time rates compress it,
+  // and past four times the rocks are left alone so they are never thrown
+  let n = Math.round(simDt / SOIL.dt);
+  if (n < 1) return;
+  soilCompressed = n > 320;
+  n = Math.min(80, n);
+  SOIL.kin(p, n);
+  soilRockT -= simDt;
+  if (soilRockT <= 0 && ROCKS) {
+    soilRockT = 0.25;
+    const list = soilCompressed ? [] : ROCKS.near(S.x, -S.z, 2.4, 0.04, []).map((r) => ({ id: r.id, x: r.sx, y: r.sy, z: r.z, a: r.a, b: r.b, h: r.h, rot: r.rot, n: N_SHAPE[r.v] }));
+    SOIL.hostRocks(list);
+  }
+  soilPoseT -= simDt;
+  if (soilPoseT <= 0) {
+    soilPoseT = 0.1;
+    let touched = false;
+    for (const m of SOIL.rocks()) {
+      if (!m.id.startsWith('h')) continue;
+      const r = ROCKS.move(Number(m.id.slice(1)), m.pos, m.quat);
+      const slot = r && ROCK_SLOT.get(r.id);
+      if (!slot) continue;
+      _rp.set(r.sx, r.z, -r.sy);
+      _rq.set(r.q[0], r.q[1], r.q[2], r.q[3]);
+      _rs.set(r.a, r.h, r.b);
+      _rm.compose(_rp, _rq, _rs);
+      rockMeshes[slot[0]].setMatrixAt(slot[1], _rm);
+      rockMeshes[slot[0]].instanceMatrix.needsUpdate = true;
+      touched = true;
+    }
+    if (touched) renderer.shadowMap.needsUpdate = true;
+  }
+  TRACKS.update(S.x, -S.z);
+  trackUniforms.uSunW.value.copy(sun.position).sub(sun.target.position).normalize();
 }
 
 // Run log: one row every 5 mission seconds, saved as CSV with K or from the
@@ -1485,7 +1633,7 @@ function placeRover(snap) {
   S.roll = Math.atan((mL - mR) / M.TRACK);
   S.slope = Math.atan(Math.hypot(Math.tan(S.pitch), Math.tan(S.roll))) / DEG;
   S.beamL = aL - S.pitch; S.beamR = aR - S.pitch;
-  S.yTarget = (mL + mR) / 2 - M.WHEEL_R - 0.008;
+  S.yTarget = (mL + mR) / 2 - M.WHEEL_R - SINK;
   S.rockUnder = 0;
   for (const w of S.wc) if (w.rock) S.rockUnder = Math.max(S.rockUnder, w.rock.h);
 
@@ -1513,6 +1661,24 @@ function placeRover(snap) {
   // wheels roll with ground speed
   const spin = (S.speed * (snap ? 0 : 1)) / M.WHEEL_R;
   for (const t of ['FL', 'FR', 'RL', 'RR']) nodes['Wheel_' + t].rotation.z -= spin * _dt;
+}
+
+// The wings as the mechanism has them: hinge angle, the actuator turning about
+// its body pin and its nut tube sliding out, the brush along its rails and the
+// strip lifted on the return.
+function poseWings() {
+  for (let k = 0; k < 2; k++) {
+    const t = 'LR'[k], sy = k ? -1 : 1, w = WINGS.w[k];
+    const h = nodes['Hinge_' + t], a = nodes['Act_' + t], rod = nodes['ActRod_' + t];
+    const b = nodes['Brush_' + t], st = nodes['BrushStrip_' + t];
+    if (!h) continue;
+    h.rotation.set(0, sy * w.th, 0);
+    const lk = linkage(w.th);
+    if (a) a.rotation.set(0, sy * lk.heading, 0);
+    if (rod) rod.position.x = lk.L;
+    if (b) b.position.x = (WING.HOME + w.s) * PANE;
+    if (st) st.position.z = -sy * w.lift;
+  }
 }
 
 // Swing each beam and carry its wheels and drive units with it.
@@ -1603,6 +1769,7 @@ addEventListener('keydown', (e) => {
   if (k === 'enter' && !S.running && go && !go.disabled && go.offsetParent !== null && e.target !== go && !(e.target instanceof HTMLInputElement)) { go.click(); return; }
   if (!S.running) return;
   if (k === 'e') togglePanels();
+  if (k === 'b') brushPanels();
   if (k === 'l') { S.lights = !S.lights; note(S.lights ? 'Lights on' : 'Lights off'); }
   if (k === 'r') toggleDrill();
   if (k === 'q') switchCam();
@@ -1656,6 +1823,7 @@ function setupTouch() {
       if (!S.running || S.over) return;
       if (hold) { keys[hold] = true; el.classList.add('hot'); return; }
       if (tap === 'e') togglePanels();
+      else if (tap === 'b') brushPanels();
       else if (tap === 'l') { S.lights = !S.lights; note(S.lights ? 'Lights on' : 'Lights off'); }
       else if (tap === 'r') toggleDrill();
       else if (tap === 'q') switchCam();
@@ -1685,9 +1853,17 @@ function switchCam() {
   note(S.cam ? 'Rear NISA camera selected' : 'Front NISA camera selected');
 }
 function togglePanels() {
-  if (Math.abs(S.speed) > 0.001) { alert_('Stow and stop before moving the panels'); return; }
-  S.panelTarget = S.panelTarget ? 0 : 1;
-  note(S.panelTarget ? 'Deploying panels to 90 deg' : 'Stowing panels');
+  if (Math.abs(S.speed) > 0.001) { alert_('Stop before moving the panels'); return; }
+  const out = WINGS.toggle();
+  const brushOut = [0, 1].some((k) => !WINGS.homeSw(k));
+  note(out ? 'Deploying: left wing then right, ' + M.HINGE_S.toFixed(0) + ' s each on the screw, one motor at a time'
+    : 'Stowing' + (brushOut ? ': brushes home first, lifted, then right wing and left' : ': right wing then left') + '. The rover drives once both STOWED switches read true');
+}
+function brushPanels() {
+  if (Math.abs(S.speed) > 0.001) { alert_('Stop before brushing the panels'); return; }
+  if (!WINGS.brush()) return;
+  note('Brushing: left wing then right, ' + (WING.STROKE / M.BRUSH_V).toFixed(0) + ' s out with the strip down, '
+    + (WING.STROKE / M.BRUSH_V).toFixed(0) + ' s back lifted. Dust falls off the free edge');
 }
 // Contingency: if the drill stalls or reaches its 4 hour limit, the rover
 // retracts, records the depth reached and moves on to the next drill site.
@@ -1729,7 +1905,7 @@ function step(dt) {
   // the rover, exactly as it would from the ground.
   const cmd = takeCmd();
   const wantFwd = cmd.fwd, turn = cmd.turn;
-  const locked = S.panels > 0.02 || S.drill > 0.02 || S.drillJam || S.analysing > 0;
+  const locked = !WINGS.stowed() || S.drill > 0.02 || S.drillJam || S.analysing > 0;
   const cmdSpd = psr ? M.SPEED_PSR : M.SPEED;
 
   // Lunar gravity on the wheels. Weight 253.5 N. The drive force needed is
@@ -1794,7 +1970,9 @@ function step(dt) {
     }
     S.odo += Math.abs(d);
     // dust accrues with driving, faster on the fine grained PSR floor
-    S.dust = Math.min(0.30, S.dust + Math.abs(d) * (psr ? 2.6e-4 : 1.0e-4));
+    const dd = Math.abs(d) * (psr ? 2.6e-4 : 1.0e-4);
+    S.dust = Math.min(0.30, S.dust + dd);
+    WINGS.addDust(dd, 0.30);                      // the cells too, until a brush takes it off
   }
   placeRover(false);
   // Contact checks after the move. A wheel that cannot climb, or a chassis that
@@ -1828,14 +2006,18 @@ function step(dt) {
   // regolith settles on every upward facing surface and never comes off
   const dz = Math.min(0.85, S.dust * 3.2);
   for (const mt of dustable) mt.color.lerpColors(mt.userData.base, DUSTCOL, dz);
+  // the cells carry their own dust, column by column, so a brushed column shows clean
+  for (let k = 0; k < 2; k++) for (let i = 0; i < cellMats[k].length; i++) {
+    const m = cellMats[k][i];
+    m.color.lerpColors(m.userData.base, DUSTCOL, Math.min(0.85, WINGS.colDust(k, i) * 3.2));
+  }
 
   if (S.onLander && S.odo > 6) { S.onLander = false; if (!EXPLORE) advance(1); }
 
   // --- mechanisms --------------------------------------------------------
-  const rate = dt / 40;                              // 40 s to swing a panel
-  S.panels += Math.sign(S.panelTarget - S.panels) * Math.min(rate, Math.abs(S.panelTarget - S.panels));
-  nodes.Hinge_L.rotation.y = S.panels * 90 * DEG;
-  nodes.Hinge_R.rotation.y = -S.panels * 90 * DEG;
+  S.mechW = WINGS.step(dt);
+  S.panels = WINGS.panels;
+  poseWings();
   nodes.Light_L.material.emissiveIntensity = S.lights ? 3 : 0;
   nodes.Light_R.material.emissiveIntensity = S.lights ? 3 : 0;
   for (const sp of headlights) sp.intensity = S.lights ? 10 : 0;
@@ -1899,11 +2081,10 @@ function step(dt) {
   // all the time; the radio listens, or transmits while data is going home;
   // cameras are off while drilling. The PDU loses a share of everything it feeds.
   const tx = S.link > 0.5 && S.buffer > 0.01;
-  const hinging = Math.abs(S.panelTarget - S.panels) > 1e-4;
   const avionics = M.P_BASE + (tx ? M.P_RADIO_TX : M.P_RADIO_RX);
   S.sciW = drillW + sciW;
   const outside = S.mobW + (S.lights ? M.P_LIGHTS : 0) + (S.drilling ? 0 : M.P_CAMERA)
-    + drillW + sciW + (hinging ? M.P_HINGE : 0);
+    + drillW + sciW + S.mechW;
 
   // --- thermal -----------------------------------------------------------
   // One node: the electronics plate and the battery in the warm box. Heat comes
@@ -2030,8 +2211,9 @@ function watch(shadow, psr) {
   flag('R5', soc < M.BATT_SHED ? 'r' : soc < M.BATT_LOW ? 'y' : 'g',
     (soc * 100).toFixed(0) + ' percent state of charge');
   flag('R6', S.link > 0.5 ? 'g' : 'y', S.link > 0.5 ? 'Acquired' : 'No link, buffering');
-  flag('R10', S.dust > M.DUST_ALLOW ? 'r' : S.dust > M.DUST_ALLOW * 0.7 ? 'y' : 'g',
-    (S.dust * 100).toFixed(1) + ' percent, allowance 18');
+  const adust = Math.max(WINGS.dustLoss(0), WINGS.dustLoss(1));
+  flag('R10', adust > M.DUST_ALLOW ? 'r' : adust > M.DUST_ALLOW * 0.7 ? 'y' : 'g',
+    (adust * 100).toFixed(1) + ' percent, allowance 18' + (WINGS.w.some((w) => w.derated) ? ', brush stuck' : ''));
   flag('R13', S.tin > M.PLATE_MAX_K ? 'r' : S.tec > 0 || S.tin > M.CH_MAX_K ? 'y' : 'g',
     S.tin > M.PLATE_MAX_K ? 'Over the plate limit' : S.tec > 0 ? 'Backup cooler on' : shadow ? 'In shadow' : 'Sunlit');
   if (!EXPLORE) flag('R18', range > M.LIMIT_RANGE ? 'y' : 'g',
@@ -2091,7 +2273,7 @@ function hud() {
     const now = performance.now();
     if (!hud.pwrT || now - hud.pwrT > 250) { hud.pwrT = now; $('pwr').innerHTML = powerCard(); }
   }
-  $('dust').textContent = (S.dust * 100).toFixed(1) + ' %';
+  $('dust').textContent = (WINGS.dustLoss(0) * 100).toFixed(1) + ' / ' + (WINGS.dustLoss(1) * 100).toFixed(1) + ' %';
 
   const te = $('tin');
   te.textContent = (S.tin - 273.15).toFixed(1) + ' °C';
@@ -2147,8 +2329,8 @@ function hud() {
   sl.textContent = (S.slip * 100).toFixed(0) + ' %, ' + S.wheelTq.toFixed(2) + ' N m';
   sl.className = S.slip > M.SLIP_STOP ? 'r' : S.slip > 0.15 ? 'y' : 'g';
   $('mobw').textContent = S.mobW.toFixed(0) + ' W';
-  $('panels').textContent = S.panels > 0.98 ? 'Deployed 90 deg'
-    : S.panels < 0.02 ? 'Stowed' : 'Moving ' + (S.panels * 90).toFixed(0) + ' deg';
+  { const a = WINGS.status(0), b = WINGS.status(1);
+    $('panels').textContent = a === b ? a.charAt(0).toUpperCase() + a.slice(1) : 'L ' + a + ', R ' + b; }
   $('drill').textContent = S.analysing > 0
     ? 'Analysing, ' + Math.ceil(S.analysing / 60) + ' min left'
     : S.drillJam ? 'Jammed'
@@ -2375,6 +2557,14 @@ function updateCamera(dt, now) {
   bakeStep(4);
   earthMesh.position.copy(camera.position).addScaledVector(earthDir, 37000);
   sunHalo.position.copy(sunDisc.position);
+  // The glare is drawn over everything, so it only shows as much as the disc
+  // itself can be seen from the eye: three rays across the half degree disc,
+  // marched over the terrain toward the sun. Behind a ridge or below the
+  // horizon there is no disc, so no glare.
+  sunSeenT = sunSeenAt(camera.position);
+  sunSeen += (sunSeenT - sunSeen) * Math.min(1, dt * 6);
+  sunHalo.material.opacity = sunSeen;
+  sunHalo.visible = sunSeen > 0.004;
   renderer.shadowMap.needsUpdate = true;
 
   const feed = $('feed');
@@ -2475,7 +2665,7 @@ function finish(won, why) {
       ' m of the ' + M.LIMIT_RANGE + ' m limit'],
     ['Energy remaining', S.wh.toFixed(0) + ' Wh, ' + (soc * 100).toFixed(1) + ' percent'],
     ['Energy from the array', S.genWh.toFixed(0) + ' Wh'],
-    ['Dust on the array', (S.dust * 100).toFixed(1) + ' percent of the 18 percent allowance'],
+    ['Dust on the array', (Math.max(WINGS.dustLoss(0), WINGS.dustLoss(1)) * 100).toFixed(1) + ' percent of the 18 percent allowance'],
     ['Mission elapsed', hms(S.t)],
   ];
   let risk = '';
@@ -2561,6 +2751,7 @@ function frameBody(now) {
   if (document.hidden) return;
   if (rawDt > 0 && rawDt < 1 && !MANUAL) adaptResolution(rawDt);
   if (rover) {
+    if (!soilTried && ROCKS && S.wc[0] && S.wc[0].px !== undefined) startSoil();
     if (S.running && !S.over) {
       const dt = real * S.warp;
       // substep so fast time rates stay stable
@@ -2569,6 +2760,7 @@ function frameBody(now) {
       const moving = Math.abs(S.speed) > 0 || lc.fwd || lc.turn || cmdQ.some((c) => c.fwd || c.turn);
       const n = Math.min(80, Math.max(Math.ceil(dt / 2), moving ? Math.ceil(dt * M.SPEED / 0.02) : 1));
       for (let i = 0; i < n; i++) step(dt / n);
+      soilTick(dt);
       hud();
       if (HERITAGE) heritageTick();
       if (EXPLORE && !recentering) {
@@ -2918,27 +3110,51 @@ function skyLine() {
 // nearest to now. Sun, Earth, ground temperature and power stay real for that
 // moment, and the button or F goes back to real time.
 let FULL = false;
+// Is the whole solar disc clear of the terrain at the rover for this sky? The
+// test point is the middle of the stowed panels, about 0.45 m up.
+function litAt(e) {
+  if (!(e.sun_el > 0.3)) return false;
+  const sa = (ROUTE_AZ - e.sun_az) * DEG, se = (e.sun_el - 0.27) * DEG;
+  return !blocked(S.x, -S.z, terrainH(S.x, S.z) + 0.45, Math.cos(sa), Math.sin(sa), Math.tan(se), 1.05);
+}
+// The time to show: the highest sun that actually reaches the rover, within half
+// a lunation of now. Near the poles, where the sun never climbs far, the highest
+// lit sun anywhere in the table, nearest to now. If terrain blocks the sun at
+// this spot at every time in the table, the highest sun, flagged as not lit.
 function bestLight() {
   const E = TABLE, st = siteNow(), hNow = hoursAt(E, simMs()), last = (E.n - 1) * E.step_h;
-  const el = (tH) => ephemAt(E, st.lat, st.lon, st.h, Math.max(0, Math.min(last, tH))).sun_el;
-  let best = -99, bt = hNow;
+  const at = (tH) => ephemAt(E, st.lat, st.lon, st.h, Math.max(0, Math.min(last, tH)));
   const span = 14.8 * 24;
-  for (let tH = Math.max(0, hNow - span); tH <= Math.min(last, hNow + span); tH += E.step_h) {
-    const v = el(tH);
-    if (v > best) { best = v; bt = tH; }
-  }
-  if (best < 8) {
+  const scan = (t0, t1, needLit) => {
+    let best = -99, bt = null;
+    for (let tH = Math.max(0, t0); tH <= Math.min(last, t1); tH += E.step_h) {
+      const e = at(tH);
+      if (e.sun_el <= best || (needLit && !litAt(e))) continue;
+      best = e.sun_el; bt = tH;
+    }
+    return { best, bt };
+  };
+  let r = scan(hNow - span, hNow + span, true), lit = true;
+  if (r.bt === null || r.best < 8) {
+    // every lit sample in the table, then the one nearest to now within 0.5 deg of the top
     const all = [];
     let top = -99;
-    for (let tH = 0; tH <= last; tH += E.step_h) { const v = el(tH); all.push([tH, v]); if (v > top) top = v; }
-    if (top > best + 0.5) {
+    for (let tH = 0; tH <= last; tH += E.step_h) {
+      const e = at(tH);
+      if (e.sun_el > 0.3 && e.sun_el > top - 0.5 && litAt(e)) { all.push([tH, e.sun_el]); if (e.sun_el > top) top = e.sun_el; }
+    }
+    if (top > (r.bt === null ? -99 : r.best + 0.5)) {
       let nd = Infinity;
-      for (const [tH, v] of all) if (v >= top - 0.5 && Math.abs(tH - hNow) < nd) { nd = Math.abs(tH - hNow); bt = tH; best = v; }
+      for (const [tH, v] of all) if (v >= top - 0.5 && Math.abs(tH - hNow) < nd) { nd = Math.abs(tH - hNow); r = { best: v, bt: tH }; }
     }
   }
-  let rt = bt;
-  for (let d = -6; d <= 6; d += 0.5) { const v = el(bt + d); if (v > best) { best = v; rt = bt + d; } }
-  return { ms: msAt(E, Math.max(0, Math.min(last, rt))), el: best };
+  if (r.bt === null) { r = scan(hNow - span, hNow + span, false); lit = false; }
+  let rt = r.bt, best = r.best;
+  for (let d = -6; d <= 6; d += 0.5) {
+    const e = at(r.bt + d);
+    if (e.sun_el > best && (!lit || litAt(e))) { best = e.sun_el; rt = r.bt + d; }
+  }
+  return { ms: msAt(E, Math.max(0, Math.min(last, rt))), el: best, lit };
 }
 let lightBusy = false;
 function toggleLight() {
@@ -2946,6 +3162,7 @@ function toggleLight() {
   if (FULL) { backToNow(); return; }
   const b = bestLight();
   if (!(b.el > 0)) { alert_('No sunlight reaches this spot at any time from 2026 to 2030'); return; }
+  if (!b.lit) alert_('Terrain shades this spot at every time from 2026 to 2030. Showing the highest sun; drive into the open for direct light');
   lightBusy = true;
   FULL = true;
   TIME.t0 = b.ms - S.t * 1000; TIME.live = false; TIME.last = 0;
@@ -3037,7 +3254,7 @@ function siteBrief() {
     + '<a href="./" id="xpHome" class="xplink" style="margin-left:18px">Home screen</a></div>';
   const hint = '<p class="hint" style="margin-top:12px">' + (COARSE
     ? 'The pad drives the rover. &minus;1 DAY and +1 DAY move the sun, GLOBE goes back to the globe. Drag to look around, pinch to zoom, tap the battery panel for the power budget.'
-    : '[ and ] move the sun a day (shift for 5 days), F full light, N back to now. M goes back to the globe. W A S D drive, Q camera, L lights, E panels, R drill.')
+    : '[ and ] move the sun a day (shift for 5 days), F full light, N back to now. M goes back to the globe. W A S D drive, Q camera, L lights, E panels, B brush the panels, R drill.')
     + ' The fine ground follows the rover across the 4 km field.</p>';
   // on a short screen the button comes before the table, so it is on screen without scrolling
   card.innerHTML = head + (innerHeight < 560 ? goRow + specs : specs + goRow) + hint;
@@ -3048,7 +3265,7 @@ function siteBrief() {
 
 // Small hook to jump the rover around when demoing a section.
 // PRISM.jump(241, 0) puts it at the PSR rim. PRISM.S holds live mission state.
-window.PRISM = { manual(on) { MANUAL = on; fakeNow = performance.now(); last = fakeNow; if (on) { prScale = 1; renderer.setPixelRatio(1); if (POST) { POST.composer.setPixelRatio(1); POST.composer.setSize(innerWidth, innerHeight); } } }, step(ms) { fakeNow += ms; frameBody(fakeNow); }, simOnly(ms) { fakeNow += ms; last = fakeNow; if (S.running && !S.over) { const dt = Math.min(0.05, ms / 1000) * S.warp; const n = Math.min(80, Math.max(Math.ceil(dt / 2), Math.ceil(dt * M.SPEED / 0.02))); for (let i = 0; i < n; i++) step(dt / n); } easePose(Math.min(0.05, ms / 1000)); }, placeRover, finish, get HF() { return HF; }, get XS() { return XS; }, get HERITAGE() { return HERITAGE; }, get HMOVE() { return HMOVE; }, get VISITS() { return VISITS; }, recenterCore, get EXPLORER() { return EXPLORER; }, get ROCKS() { return ROCKS; }, climbState, updateRockMeshes, saveRunLog, RUNLOG, get nodes() { return nodes; }, S, M, TRIPS, get TRIP() { return TRIP; }, get OPS() { return OPS; }, get camMode() { return camMode; }, set camMode(v) { camMode = v; }, guide, look, camera, rover: () => rover, get PAD() { return PAD; }, inShadow, scene, sun, renderer, THREE, patchLog, sunVis, get scale() { return prScale; }, jump(sx, sy = 0, yaw = null) { S.x = sx; S.z = -sy; if (yaw !== null) S.yaw = yaw * Math.PI / 180; S.sunVis = inShadow(sx, sy) ? 0 : 1; sunVis.value = 0.02 + 0.98 * S.sunVis; placeRover(true); camSnap = true; } };
+window.PRISM = { manual(on) { MANUAL = on; fakeNow = performance.now(); last = fakeNow; if (on) { prScale = 1; renderer.setPixelRatio(1); if (POST) { POST.composer.setPixelRatio(1); POST.composer.setSize(innerWidth, innerHeight); } } }, step(ms) { fakeNow += ms; frameBody(fakeNow); }, simOnly(ms) { fakeNow += ms; last = fakeNow; if (S.running && !S.over) { const dt = Math.min(0.05, ms / 1000) * S.warp; const n = Math.min(80, Math.max(Math.ceil(dt / 2), Math.ceil(dt * M.SPEED / 0.02))); for (let i = 0; i < n; i++) step(dt / n); soilTick(dt); } easePose(Math.min(0.05, ms / 1000)); }, get SOIL() { return SOIL; }, get TRACKS() { return TRACKS; }, get SINK() { return SINK; }, placeRover, finish, get HF() { return HF; }, get XS() { return XS; }, get HERITAGE() { return HERITAGE; }, get HMOVE() { return HMOVE; }, get VISITS() { return VISITS; }, recenterCore, get EXPLORER() { return EXPLORER; }, get ROCKS() { return ROCKS; }, climbState, updateRockMeshes, saveRunLog, RUNLOG, get nodes() { return nodes; }, S, M, TRIPS, get TRIP() { return TRIP; }, get OPS() { return OPS; }, get camMode() { return camMode; }, set camMode(v) { camMode = v; }, guide, look, camera, rover: () => rover, get PAD() { return PAD; }, inShadow, scene, sun, renderer, THREE, patchLog, sunVis, get scale() { return prScale; }, jump(sx, sy = 0, yaw = null) { S.x = sx; S.z = -sy; if (yaw !== null) S.yaw = yaw * Math.PI / 180; S.sunVis = inShadow(sx, sy) ? 0 : 1; sunVis.value = 0.02 + 0.98 * S.sunVis; placeRover(true); camSnap = true; } };
 
 $('go').disabled = true;
 // On a phone the run starts full screen, turned sideways, where the browser allows
@@ -3164,4 +3381,6 @@ function openDesign(e) {
 if ($('rvName')) $('rvName').textContent = DESIGN.name;
 if ($('rvEdit')) $('rvEdit').onclick = openDesign;
 window.PRISM.DESIGN = DESIGN;
+window.PRISM.WINGS = WINGS;
+window.PRISM.light = { toggleLight, bestLight, litAt, at(ms) { const st = siteNow(); return ephemAt(TABLE, st.lat, st.lon, st.h, hoursAt(TABLE, ms)); }, get TABLE() { return TABLE; }, beams() { return [pose.bL, pose.bR]; }, get FULL() { return FULL; }, get sunSeen() { return sunSeen; }, get halo() { return sunHalo.material.opacity; } };
 window.PRISM.openDesign = openDesign;
